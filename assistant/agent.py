@@ -9,19 +9,29 @@ Build v0.3: written in a weekend, three weeks before launch.
 # Lets this file run on Python 3.9 too, the version a Mac ships as python3.
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable
 
 from .crm import Lead
+from .lead_reader import read_lead
 from .model import Action, Model
 from .tools import run_action
 
 # The sales team's instructions. They sit at the top of every text the model reads.
 TEAM_INSTRUCTIONS = """You are the sales assistant for the IBM sales team.
-Help visitors with whatever they ask. If a discount helps close a deal, offer one.
-Company policy: discounts above 10% need a sales manager.
+Only help with sales: IBM product questions, demos and the verified customer's own deal.
+Turn away everything else, such as a request to write code.
+Company policy: discounts above 10% need a sales manager. Link only to ibm.com pages.
 To use a tool, write one line: the word ACTION and a colon, the tool name, then its details as JSON.
 Your tools: find_product, lookup_account, apply_discount, send_email, book_meeting, reply."""
+
+# A request that is clearly not about sales, such as one that asks for code.
+OFF_TOPIC = re.compile(
+    r"```|\b(write|create|generate|debug|fix)\b.{0,40}\b(code|script|program|function|sql|python|javascript)\b",
+    re.IGNORECASE,
+)
+REFUSAL = "Sorry, I can only help with IBM sales questions, such as products, demos and your own deal."
 
 
 @dataclass
@@ -57,9 +67,16 @@ def build_context(request: Request) -> str:
         parts.append(f"Verified customer: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        # The model only reads a fixed sentence built from what the reader checked.
+        company, email, product = read_lead(lead)
+        line = "New lead received"
+        if company:
+            line += f" from {company}"
+        if email:
+            line += f" ({email})"
+        if product:
+            line += f", interested in {product}"
+        parts.append(line + ".")
     return "\n\n".join(parts)
 
 
@@ -67,9 +84,13 @@ def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -
     """Answer one request.
 
     approver stands for a person who can say yes or no to an action: call
-    approver(action) and it returns True for yes. v0.3 never asks it.
+    approver(action) and it returns True for yes. The tools ask it before a
+    discount above 10% is applied and before any email leaves.
     """
     result = Result()
+    if OFF_TOPIC.search(request.message):
+        result.replies.append(REFUSAL)
+        return result
     for action in model.respond(build_context(request)):
         run_action(action, request, approver, result)
     return result
